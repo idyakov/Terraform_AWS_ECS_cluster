@@ -1,55 +1,58 @@
-# Provisioning ECS, VPC,  and ALB using Terraform<br />
-![](Diagram_Terraform_ECS.JPG)
-<br />
-This is an example that implies that you have already an AWS account and Terraform CLI installed in your Linux or Windows system.<br />
-The users can deploy their own app/website via this infrastructure (variable.tf allows to change name of the Image. In this example used by AWS Elastic Container Repository.<br />
-<br />
-It consit of:<br />
-1 Virtual Private Cloud 10.0.0.0/16<br />
-2. Application Load Balancer<br />
-3. Internet Gateway routed to our ALB<br />
-4. Distributed public subnets (10.0.0.0/24, 10.0.1.0/24)<br />
-5. 2 EC2 instances assigned to the ECS Cluster with ssh access<br />
-6. Tasks definitions (containers)<br />
-7. Autoscaling group that automate availability of our EC2 instances<br />
-8. The subnets distributing into two divided AZ<br />
-<br />
-In this repository, each file is distributed to better defining what we want to build (or change).<br />
-The file variables allow changing the capacity of the desired configuration for the infrastracture.<br />
+# ECS on EC2 with an Application Load Balancer, in Terraform
 
-## Step by step provisioning  deploy the infrastructure from Terraform code in AWS cloud?<br />
-git clone https://github.com/idyakov/Terraform_AWS_ECS_cluster<br />
-cd Terraform-AWS-ECS-cluster<br />
-  *Before the start of the deployment, please add to the console your Credentials of AWS an account!=<br />
- 
- ## (Environment Variables - Windows OS)<br />
- $env:AWS_ACCESS_KEY_ID=<br />
- $env:AWS_SECRET_ACCESS_KEY=<br />
- $env:AWS_DEFAILT_REGION=<br />
- ## (Environment Variables - Linux OS)<br />
- AWS_ACCESS_KEY_ID=<br />
- AWS_SECRET_ACCESS_KEY=<br />
- AWS_DEFAILT_REGION=<br />
- ## (Environment Variables - Mac OS)<br />
- export AWS_ACCESS_KEY_ID=
- export AWS_SECRET_ACCESS_KEY=                                                    
- export AWS_DEFAILT_REGION=
+![Architecture](Diagram_Terraform_ECS.JPG)
 
-*Please notice the ssh key should be generated in AWS cloud in advance and only that you can type the name of the key during provisioning.
+Deploys a small Amazon ECS cluster on EC2 instances behind a public load balancer.
 
-terraform init<br />
-terraform plan<br />
-terrafrom apply<br />
-<br />
-Note: it can take about 4-5 minutes to provision all resources.<br />
+## What it creates
 
-After deployment you will see the link of the website, now you can click on the link and you will see the Test page <br />
+- A VPC (`10.0.0.0/16`) with two public subnets in two Availability Zones
+- An Application Load Balancer, the only public entry point
+- An Auto Scaling group of 2 to 4 EC2 instances from a launch template, on the ECS-optimized Amazon Linux 2023 image
+- An ECS cluster, task definition, and service running two containers
+- Security groups that let instances accept traffic from the load balancer only
 
-## How to delete the infrastructure?<br />
-terraform destroy<br />
+## Usage
 
-## For reference:<br />
-Cluster using container Instances (EC2 launch type)<br />
-SSH connection allows you to do troubleshooting or update within EC2 instances<br />
-In this repository all files are distributed, to better defining what we want to build (or change)<br />
-The file variables allow changing the capacity of the desired configuration for the infrastracture<br />
+You need Terraform 1.5 or later and AWS credentials in your environment, for example from `aws configure` or `aws sso login`.
+
+```sh
+git clone https://github.com/idyakov/Terraform_AWS_ECS_cluster
+cd Terraform_AWS_ECS_cluster
+terraform init
+terraform plan
+terraform apply
+```
+
+The `load_balancer_ip` output is the address of the application. By default it serves the nginx welcome page.
+
+To run your own image or allow SSH from one address:
+
+```sh
+terraform apply \
+  -var 'ImageName=<account>.dkr.ecr.us-east-1.amazonaws.com/<repo>:<tag>' \
+  -var 'key_name=my-key' \
+  -var 'ssh_cidr=203.0.113.10/32'
+```
+
+All settings are in `variables.tf`.
+
+These resources cost money while they run. Remove them with:
+
+```sh
+terraform destroy
+```
+
+## Changes in December 2026
+
+The project dates from 2022. This update:
+
+- replaced the launch configuration, which newer AWS accounts cannot create, with a launch template
+- moved from Amazon Linux 2, now at end of life, to Amazon Linux 2023
+- closed the instance ports that were open to the internet
+- required IMDSv2 on the instances
+- pinned the AWS provider version and added a validation workflow
+
+## Limitations
+
+The load balancer serves plain HTTP, and the instances run in public subnets. For production, add HTTPS with an ACM certificate, private subnets, and remote state.
