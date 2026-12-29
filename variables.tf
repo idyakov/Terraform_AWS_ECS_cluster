@@ -2,8 +2,7 @@ variable "region" {
   type    = string
   default = "us-east-1"
 }
-#variable "awsAccessKey" {}
-#variable "awsSecretKey" {}
+
 variable "instance_type" {
   type    = string
   default = "t3.micro"
@@ -11,7 +10,8 @@ variable "instance_type" {
 
 variable "aws_ecs_cluster" {
   type        = string
-  description = "Please type the name of your cluster"
+  description = "Name of the ECS cluster"
+  default     = "main-cluster"
 }
 
 variable "ServiceName" {
@@ -21,13 +21,20 @@ variable "ServiceName" {
 
 variable "key_name" {
   type        = string
-  description = "Please insert your ssh key name for the EC2"
+  description = "Name of an existing EC2 key pair. Leave null to launch without SSH access."
+  default     = null
 }
 
-#Allows choosing your own app from the ECR
+variable "ssh_cidr" {
+  type        = string
+  description = "CIDR allowed to reach the instances over SSH, for example 203.0.113.10/32. Leave null to keep port 22 closed."
+  default     = null
+}
+
+# Container image to run: a public image or your own from ECR
 variable "ImageName" {
   type    = string
-  default = "940236515386.dkr.ecr.us-east-1.amazonaws.com/docker_file:latest"
+  default = "public.ecr.aws/nginx/nginx:stable"
 }
 
 variable "ContainerMemory" {
@@ -43,17 +50,17 @@ variable "desired_count_services" {
   default = 2
 }
 variable "max" {
-  description = "max_EC2_of_ASG"
+  description = "Maximum number of EC2 instances"
   type        = number
   default     = 4
 }
 variable "min" {
-  description = "min_EC2_of_ASG"
+  description = "Minimum number of EC2 instances"
   type        = number
   default     = 2
 }
 variable "dsr" {
-  description = "desired_EC2_of_ASG"
+  description = "Desired number of EC2 instances"
   type        = number
   default     = 2
 }

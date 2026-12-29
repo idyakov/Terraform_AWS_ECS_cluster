@@ -1,22 +1,14 @@
-provider "aws" {
-  region = var.region # you can change the Region and start deploy
-
-  #  access_key = var.awsAccessKey
-  #  secret_key = var.awsSecretKey
-}
-data "aws_availability_zones" "available" {}
-data "aws_ami" "latest_amazon_linux" {
-  owners      = ["amazon"]
-  most_recent = true
-  filter {
-    name   = "name"
-    values = ["amzn2-ami-ecs-hvm-*-x86_64-ebs"]
-  }
+data "aws_availability_zones" "available" {
+  state = "available"
 }
 
-# Newtork deployment
+# Always resolves to the current ECS-optimized Amazon Linux 2023 image
+data "aws_ssm_parameter" "ecs_ami" {
+  name = "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
+}
+
+# Network
 resource "aws_vpc" "main" {
-  #  name       = "cluster_vpc"
   cidr_block           = "10.0.0.0/16"
   enable_dns_support   = true
   enable_dns_hostnames = true
@@ -70,16 +62,20 @@ resource "aws_subnet" "public_subnet_2" {
   }
 }
 
-resource "aws_security_group" "main_security_gr_ecs" {
-  name   = "allow traffic"
-  vpc_id = aws_vpc.main.id
+# The load balancer is the only public entry point
+resource "aws_security_group" "alb" {
+  name        = "ecs-alb"
+  description = "HTTP from the internet to the load balancer"
+  vpc_id      = aws_vpc.main.id
+
   ingress {
-    description = "TLS from VPC"
-    from_port   = 0
-    to_port     = 65535
+    description = "HTTP"
+    from_port   = 80
+    to_port     = 80
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
+
   egress {
     from_port   = 0
     to_port     = 0
@@ -88,12 +84,45 @@ resource "aws_security_group" "main_security_gr_ecs" {
   }
 }
 
-#Application Load Balancer deploy
-resource "aws_alb" "ecs_main" {
+# Instances accept container traffic from the load balancer only
+resource "aws_security_group" "ecs_instances" {
+  name        = "ecs-instances"
+  description = "Container ports from the load balancer, optional SSH"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    description     = "Dynamic container ports"
+    from_port       = 32768
+    to_port         = 65535
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+
+  dynamic "ingress" {
+    for_each = var.ssh_cidr == null ? [] : [var.ssh_cidr]
+    content {
+      description = "SSH"
+      from_port   = 22
+      to_port     = 22
+      protocol    = "tcp"
+      cidr_blocks = [ingress.value]
+    }
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# Application Load Balancer
+resource "aws_lb" "ecs_main" {
   name               = "ecs-alb-main"
   load_balancer_type = "application"
   subnets            = [aws_subnet.public_subnet_1.id, aws_subnet.public_subnet_2.id]
-  security_groups    = [aws_security_group.main_security_gr_ecs.id]
+  security_groups    = [aws_security_group.alb.id]
   internal           = false
   tags = {
     Name    = "ecs_main"
@@ -101,7 +130,7 @@ resource "aws_alb" "ecs_main" {
   }
 }
 
-resource "aws_alb_target_group" "ecs_main" {
+resource "aws_lb_target_group" "ecs_main" {
   name        = "target-group-ecs-main"
   port        = 80
   protocol    = "HTTP"
@@ -109,12 +138,12 @@ resource "aws_alb_target_group" "ecs_main" {
   target_type = "instance"
 }
 
-resource "aws_alb_listener" "ecs_main" {
-  load_balancer_arn = aws_alb.ecs_main.arn
+resource "aws_lb_listener" "ecs_main" {
+  load_balancer_arn = aws_lb.ecs_main.arn
   port              = "80"
   protocol          = "HTTP"
   default_action {
-    target_group_arn = aws_alb_target_group.ecs_main.arn
+    target_group_arn = aws_lb_target_group.ecs_main.arn
     type             = "forward"
   }
 }
@@ -123,52 +152,71 @@ resource "aws_ecs_cluster" "main_cluster" {
   name = var.aws_ecs_cluster
 }
 
-resource "aws_launch_configuration" "ecs_main" {
-  image_id        = data.aws_ami.latest_amazon_linux.id
-  instance_type   = var.instance_type
-  security_groups = [aws_security_group.main_security_gr_ecs.id]
-  key_name        = var.key_name
-  user_data       = templatefile("set_name_cl.sh", { cluster_name = aws_ecs_cluster.main_cluster.name })
-  # Here we are attaching the IAM instance profile, which we created in the step 4.
-  iam_instance_profile = aws_iam_instance_profile.ec2_ecs_role.name #Assigning the IAM role, to an EC2 instance on the fly
+resource "aws_launch_template" "ecs_main" {
+  name_prefix            = "ecs-main-"
+  image_id               = data.aws_ssm_parameter.ecs_ami.value
+  instance_type          = var.instance_type
+  key_name               = var.key_name
+  vpc_security_group_ids = [aws_security_group.ecs_instances.id]
+  user_data              = base64encode(templatefile("${path.module}/set_name_cl.sh", { cluster_name = aws_ecs_cluster.main_cluster.name }))
+
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.ec2_ecs_role.arn
+  }
+
+  # Require IMDSv2
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
 }
 
 resource "aws_autoscaling_group" "ecs_main" {
-  name                 = "ecs_autoscaling_group" #>>> dependens name of the Lunch configuration
-  launch_configuration = aws_launch_configuration.ecs_main.name
-  min_size             = var.min
-  max_size             = var.max
-  desired_capacity     = var.dsr
-  vpc_zone_identifier  = [aws_subnet.public_subnet_1.id, aws_subnet.public_subnet_2.id]
+  name                = "ecs_autoscaling_group"
+  min_size            = var.min
+  max_size            = var.max
+  desired_capacity    = var.dsr
+  vpc_zone_identifier = [aws_subnet.public_subnet_1.id, aws_subnet.public_subnet_2.id]
+
+  launch_template {
+    id      = aws_launch_template.ecs_main.id
+    version = aws_launch_template.ecs_main.latest_version
+  }
+
+  tag {
+    key                 = "Name"
+    value               = "ecs-instance"
+    propagate_at_launch = true
+  }
 }
 
-#Service - task definition combination
 resource "aws_ecs_service" "main_cluster_services" {
-  name = "ecs-services"
-  #  launch_type     = "EC2"
+  name            = "ecs-services"
   cluster         = aws_ecs_cluster.main_cluster.id
   task_definition = aws_ecs_task_definition.service.arn
-  desired_count   = 2
+  desired_count   = var.desired_count_services
 
   load_balancer {
-    target_group_arn = aws_alb_target_group.ecs_main.arn
+    target_group_arn = aws_lb_target_group.ecs_main.arn
     container_name   = var.ServiceName
     container_port   = var.PortNumber
   }
+
+  depends_on = [aws_lb_listener.ecs_main]
 }
 
 resource "aws_ecs_task_definition" "service" {
   family = "service"
-  container_definitions = templatefile("service.json", { name = var.ServiceName, image = var.ImageName,
-  memory = var.ContainerMemory, containerPort = var.PortNumber })
-
-  volume {
-    name      = "service-storage"
-    host_path = "/ecs/service-storage"
-  }
+  container_definitions = templatefile("${path.module}/service.json", {
+    name          = var.ServiceName
+    image         = var.ImageName
+    memory        = var.ContainerMemory
+    containerPort = var.PortNumber
+  })
 }
 
 output "load_balancer_ip" {
-  description = "DNS_name_of_your_app"
-  value       = aws_alb.ecs_main.dns_name
+  description = "DNS name of the application"
+  value       = aws_lb.ecs_main.dns_name
 }
